@@ -17,8 +17,8 @@ fd_set	readfds; // where to read from
 fd_set	writefds; // where to write to
 fd_set	allfds; // master list (listener + clients)
 int	max_fd = 0; // needed by select() to iterate up
-int	next_id = 0; // id counter to be used by select()
-char	read_buf[4096 + 1]; // max number of open files + 1 for NULL-terminator that recv() doesn't add
+int	next_id = 0; // counter to be used for assigning client ids
+char	read_buf[4096 + 1]; // max number of bytes read per one recv() + 1 for '\0'-terminator that recv() doesn't add
 char	write_buf[64]; // for the server strings only; client string have no limit so they never use it
 
 void	terminate_with_error(char *msg)
@@ -32,8 +32,8 @@ int	extract_message(char **buf, char **msg)
 	char	*newbuf;
 	int	i;
 
-	*msg = 0; // output message (empty on startup and stays empty if nothing is extracted)
-	if (*buf == 0) // buf is a pointer to the caller's string. Empty means nothing was sent
+	*msg = 0; // output message (NULL on startup and stays NULL if nothing is extracted)
+	if (*buf == 0) // buf is a pointer to the caller's char pointer. NULL means nothing was sent
 		return (0);
 	i = 0;
 	while ((*buf)[i]) // iterating through a string
@@ -45,7 +45,7 @@ int	extract_message(char **buf, char **msg)
 				terminate_with_error("Fatal error\n");
 			strcpy(newbuf, *buf + i + 1);
 			*msg = *buf; // old buffer is a message now - must be freed later! TODO
-			(*msg)[i + 1] = 0; // null-terminator
+			(*msg)[i + 1] = 0; // '\0'-terminator
 			*buf = newbuf; // buf is updated, must be freed too (even if empty - "") TODO
 			return (1); // '1' means a line was found
 		}
@@ -66,7 +66,7 @@ char	*str_join(char *buf, char *add)
 	newbuf = malloc(sizeof(*newbuf) * (len + strlen(add) + 1));
 	if (!newbuf)
 		terminate_with_error("Fatal error\n");
-	newbuf[0] = 0; // setting the first byte to NULL-terminator to be protected from garbage value
+	newbuf[0] = 0; // setting the first byte to '\0'-terminator to be protected from garbage value
 	if (buf != 0)
 		strcat(newbuf, buf);
 	free(buf);
@@ -79,7 +79,7 @@ void	broadcast(int sender, int server, char *msg)
 	for (int fd = 0; fd <= max_fd; fd++)
 	{
 		if (FD_ISSET(fd, &writefds) && fd != sender && fd != server) // if a socket within the set of sockets to write to...
-			send(fd, msg, strlen(msg), MSG_NOSIGNAL); // writing to sockets with flag to ignore error coming from sending to a closed socket
+			send(fd, msg, strlen(msg), MSG_NOSIGNAL); // writing to sockets with flag to suppress the SIGPIPE signal (when data is being sent to already closed socket)
 	}
 }
 
@@ -98,9 +98,9 @@ int	main(int argc, char **argv)
 
 	// 3. Deciding on IP address and PORT
 	struct	sockaddr_in servaddr; // holds the server's IP and port
-	bzero(&servaddr, sizeof(servaddr)); // initializing memory spot, needed for the server, with 0s
+	bzero(&servaddr, sizeof(servaddr)); // initializing memory spot, needed for the server, with 0s, so that unused fields and paddings are 0
 	servaddr.sin_family = AF_INET; // AF_INET means IPv4 (must match the socket's address-family)
-	servaddr.sin_addr.s_addr = htonl(2130706433); // unsigned integer hostlong representing host IP converted from little-endian to beg-endian which is network byte order: 127.0.0.1
+	servaddr.sin_addr.s_addr = htonl(2130706433); // unsigned integer hostlong representing host IP converted from little-endian to big-endian which is network byte order: 127.0.0.1 (=0x7F000001)
 	servaddr.sin_port = htons(atoi(argv[1])); // same for unsigned short hostshort as port number
 	
 	// 4. Binding the socket to the IP:Port
@@ -112,15 +112,17 @@ int	main(int argc, char **argv)
 		terminate_with_error("Fatal error\n");
 
 	FD_ZERO(&allfds); // emptying the set
-	FD_SET(sockfd, &allfds); // adding the listener, so it becomes readable
+	FD_SET(sockfd, &allfds); // adding listener, so select() can watch it and report when a connection is pending
 	max_fd = sockfd; // highest fd is the listener for now
 
 	while (1)
 	{
-		// select() constantly updates \"ready\" fds, so each round needs a fresh copy
+		// select() on each call overwrites \"ready\" fds, so each round needs a fresh copy
 		readfds = writefds = allfds;
 
-		// max_fd + 1 = total number of fds; NULLs mean no exception, no time-out.
+		// max_fd + 1 = the upper bound of fds for select() to scan (from 0 to max_fd + 1)
+		// readfds and writefds are those who are ready (to prevent freezing the server);
+		// NULLs mean no exception set, no time-out set.
 		if (select(max_fd + 1, &readfds, &writefds, NULL, NULL) < 0)
 			continue ; // on error continue; readfds and writefds are overwritten
  
@@ -128,7 +130,7 @@ int	main(int argc, char **argv)
 		// iterating through fds
 		for (int fd = 0; fd <= max_fd; fd++)
 		{
-			// scanning for \"readiness\"
+			// scanning every fd for \"readiness\"
 			if (!FD_ISSET(fd, &readfds))
 				continue ; // if no pending connection (nor data) on a client, skip it
 		
@@ -141,6 +143,11 @@ int	main(int argc, char **argv)
 				client_fd = accept(sockfd, (struct sockaddr *)&cli, &len);
 				if (client_fd < 0) // if error
 					continue ; // continue (no id consuming, no fd registering)
+				if (client_fd >= FD_SETSIZE)
+				{
+					close(client_fd);
+					continue ;
+				}
 				if (client_fd > max_fd)
 					max_fd = client_fd;
 				clients[client_fd].id = next_id++;// post-increment for the next client
@@ -149,7 +156,7 @@ int	main(int argc, char **argv)
 				sprintf(write_buf, "server: client %d just arrived\n", clients[client_fd].id);
 				broadcast(client_fd, sockfd, write_buf);
 			}
-			else // recv() branch, i.e. there's something meaningful from an existing client
+			else // recv() branch, i.e. closed connection OR data from an existing client
 			{
 				int	bytes_read = recv(fd, read_buf, sizeof(read_buf) - 1, 0); // 0: no flags
 				if (bytes_read <= 0) // client left (normally if '0' or with error if '-1')
@@ -158,7 +165,7 @@ int	main(int argc, char **argv)
 					FD_CLR(fd, &writefds);
 					close(fd);
 					free(clients[fd].msg); // releasing the leftover text
-					clients[fd].msg = NULL; // removing garbage value
+					clients[fd].msg = NULL; // preventing double free + next client with this fd starts clean
 					sprintf(write_buf, "server: client %d just left\n", clients[fd].id);
 					broadcast(fd, sockfd, write_buf);
 				}

@@ -22,7 +22,9 @@ server: $(OBJ)
 	@echo "1. Run it with a port number as an argument, e.g.:\n	<./mini_server 9085>"
 	@echo "Alternatively, run it with a python script:\n	<make test_python>\n"
 	@echo "2. Build a client program too (in a separate terminal session):	<make client>"
-	@echo "Then run the client with the same port, e.g.:\n	<./addons/client 9085>\n"
+	@echo "Then run the client with the same port, e.g.:\n	<./addons/client 9085> OR <nc 127.0.0.1 9085>"
+	@echo "Run another client to share messages."
+	@echo "Alternatively, run without connecting:	<printf 'abc' | nc -N 127.0.0.1 9085>\n"
 	@echo "3. Run the tests, as well:\n	<make test_shell>\n	<make test_bulk>"
 
 client: $(OBJ2)
