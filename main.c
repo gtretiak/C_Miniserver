@@ -6,6 +6,21 @@
 #include <sys/socket.h> // socket, bind, listen, accept, send, recv, sockaddr, AF_INET, SOCK_STREAM, socklen_t
 #include <netinet/in.h> // struct sockaddr_in, htons, htonl - ALLOWED? TODO
 
+typedef struct s_client {
+	int	id; // unique id;
+	char	*msg; // received text (might be incomplete due to spliting the line by TCP among several recv calls
+}	t_client;
+
+t_client	clients[FD_SETSIZE]; // array of clients indexed by fd; since it's global, internal data initialized to zero NULL for msg); select() supports at maximum 1024 fds
+
+fd_set	readfds; // where to read from
+fd_set	writefds; // where to write to
+fd_set	allfds; // master list (listener + clients)
+int	max_fd = 0; // needed by select() to iterate up
+int	next_id = 0; // id counter to be used by select()
+char	read_buf[4096 + 1]; // max number of open files + 1 for NULL-terminator that recv() doesn't add
+char	write_buf[64]; // for the server strings only; client string have no limit so they never use it
+
 void	terminate_with_error(char *msg)
 {
 	write(2, msg, strlen(msg));
@@ -59,6 +74,15 @@ char	*str_join(char *buf, char *add)
 	return (newbuf);
 }
 
+void	broadcast(int sender, int server, char *msg)
+{
+	for (int fd = 0; fd <= max_fd; fd++)
+	{
+		if (FD_ISSET(fd, &writefds) && fd != sender && fd != server) // if a socket within the set of sockets to write to...
+			send(fd, msg, strlen(msg), MSG_NOSIGNAL); // writing to sockets with flag to ignore error coming from sending to a closed socket
+	}
+}
+
 int	main(int argc, char **argv)
 {
 	// 1. Argument checking
@@ -67,41 +91,91 @@ int	main(int argc, char **argv)
 
 	// 2. Socket creation and verification
 	// AF_INET means IPv4, SOCK_STREAM means TCP, and 0 picks the default protocol
-	int	sockfd; // listening socket fd
+	int	sockfd; // listening (server's) socket fd
 	sockfd = socket(AF_INET, SOCK_STREAM, 0);
 	if (sockfd == -1)
 		terminate_with_error("Fatal error\n");
+
+	// 3. Deciding on IP address and PORT
 	struct	sockaddr_in servaddr; // holds the server's IP and port
 	bzero(&servaddr, sizeof(servaddr)); // initializing memory spot, needed for the server, with 0s
-
-	// 3. Assigning IP, PORT
 	servaddr.sin_family = AF_INET; // AF_INET means IPv4 (must match the socket's address-family)
 	servaddr.sin_addr.s_addr = htonl(2130706433); // unsigned integer hostlong representing host IP converted from little-endian to beg-endian which is network byte order: 127.0.0.1
 	servaddr.sin_port = htons(atoi(argv[1])); // same for unsigned short hostshort as port number
 	
-	// 4. Binding newly created socket to given IP and verification
+	// 4. Binding the socket to the IP:Port
 	if ((bind(sockfd, (const struct sockaddr *)&servaddr, sizeof(servaddr))) != 0)
 		terminate_with_error("Fatal error\n");
 	
-	// 5. Starting listening (10 is the backlog)
+	// 5. Starting listening with decision on max number of pending connections to it)
 	if (listen(sockfd, 10) != 0)
 		terminate_with_error("Fatal error\n");
-	struct sockaddr_in	cli; // receives the connecting client's address
-	socklen_t		len = sizeof(cli);
-	int	connfd; // accepted client fd
-	connfd = accept(sockfd, (struct sockaddr *)&cli, &len);
-	if (connfd < 0)
-		terminate_with_error("Fatal error\n"); // Correct? TODO
-	setup once:   check args → socket → bind → listen
-              FD_ZERO, FD_SET(sockfd), max_fd = sockfd
+
+	FD_ZERO(&allfds); // emptying the set
+	FD_SET(sockfd, &allfds); // adding the listener, so it becomes readable
+	max_fd = sockfd; // highest fd is the listener for now
 
 	while (1)
 	{
-		copy the master fd_set → select();
-		for each fd up to max_fd:
-			not ready?
-				skip
-			fd == sockfd  → accept a new client, register it, announce
-			otherwise     → recv: disconnect, or data → extract lines → broadcast
+		// select() constantly updates \"ready\" fds, so each round needs a fresh copy
+		readfds = writefds = allfds;
+
+		// max_fd + 1 = total number of fds; NULLs mean no exception, no time-out.
+		if (select(max_fd + 1, &readfds, &writefds, NULL, NULL) < 0)
+			continue ; // on error continue; readfds and writefds are overwritten
+ 
+
+		// iterating through fds
+		for (int fd = 0; fd <= max_fd; fd++)
+		{
+			// scanning for \"readiness\"
+			if (!FD_ISSET(fd, &readfds))
+				continue ; // if no pending connection (nor data) on a client, skip it
+		
+			// accepting and registering a new client
+			if (fd == sockfd)
+			{
+				struct sockaddr_in	cli; // receives the connecting client's address
+				socklen_t		len = sizeof(cli);
+				int	client_fd; // accepted client fd
+				client_fd = accept(sockfd, (struct sockaddr *)&cli, &len);
+				if (client_fd < 0) // if error
+					continue ; // continue (no id consuming, no fd registering)
+				if (client_fd > max_fd)
+					max_fd = client_fd;
+				clients[client_fd].id = next_id++;// post-increment for the next client
+				clients[client_fd].msg = NULL; // every client starts empty
+				FD_SET(client_fd, &allfds); // from the next round this client is watched by select()
+				sprintf(write_buf, "server: client %d just arrived\n", clients[client_fd].id);
+				broadcast(client_fd, sockfd, write_buf);
+			}
+			else // recv() branch, i.e. there's something meaningful from an existing client
+			{
+				int	bytes_read = recv(fd, read_buf, sizeof(read_buf) - 1, 0); // 0: no flags
+				if (bytes_read <= 0) // client left (normally if '0' or with error if '-1')
+				{
+					FD_CLR(fd, &allfds); // clearing fd from the set and stop watching it
+					FD_CLR(fd, &writefds);
+					close(fd);
+					free(clients[fd].msg); // releasing the leftover text
+					clients[fd].msg = NULL; // removing garbage value
+					sprintf(write_buf, "server: client %d just left\n", clients[fd].id);
+					broadcast(fd, sockfd, write_buf);
+				}
+				else // data to read arrived
+				{
+					read_buf[bytes_read] = 0; // NULL-terminating the chunk
+					clients[fd].msg = str_join(clients[fd].msg, read_buf);
+					char	*line;
+					while (extract_message(&clients[fd].msg, &line))
+					{
+						sprintf(write_buf, "client %d: ", clients[fd].id);
+						broadcast(fd, sockfd, write_buf);
+						broadcast(fd, sockfd, line);
+						free(line);
+					}
+				}
+			}
+		}
 	}
 }
