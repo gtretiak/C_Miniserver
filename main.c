@@ -8,18 +8,18 @@
 
 typedef struct s_client {
 	int	id; // unique id;
-	char	*msg; // received text (might be incomplete due to spliting the line by TCP among several recv calls
+	char	*msg; // received text (might be incomplete due to spliting the line by TCP among several recv calls)
 }	t_client;
 
-t_client	clients[FD_SETSIZE]; // array of clients indexed by fd; since it's global, internal data initialized to zero NULL for msg); select() supports at maximum 1024 fds
+t_client	clients[FD_SETSIZE]; // array of clients indexed by fd; since it's global, internal data initialized to zero NULL for msg; select() supports simultaneously only fd numbers 4..1023 (out of the range means undefined behavior)
 
-fd_set	readfds; // where to read from
-fd_set	writefds; // where to write to
+fd_set	readfds; // ready to read from
+fd_set	writefds; // safe to write to
 fd_set	allfds; // master list (listener + clients)
 int	max_fd = 0; // needed by select() to iterate up
 int	next_id = 0; // counter to be used for assigning client ids
 char	read_buf[4096 + 1]; // max number of bytes read per one recv() + 1 for '\0'-terminator that recv() doesn't add
-char	write_buf[64]; // for the server strings only; client string have no limit so they never use it
+char	write_buf[64]; // for the prefix strings only ('server: ' or 'client %d: '); client string have no limit so they never use it
 
 void	terminate_with_error(char *msg)
 {
@@ -44,9 +44,9 @@ int	extract_message(char **buf, char **msg)
 			if (!newbuf)
 				terminate_with_error("Fatal error\n");
 			strcpy(newbuf, *buf + i + 1);
-			*msg = *buf; // old buffer is a message now - must be freed later! TODO
-			(*msg)[i + 1] = 0; // '\0'-terminator
-			*buf = newbuf; // buf is updated, must be freed too (even if empty - "") TODO
+			*msg = *buf; // old buffer is a message now - must be freed later!
+			(*msg)[i + 1] = 0; // '\0'-terminator right after '\n'
+			*buf = newbuf; // buf is updated, must be freed too (even if empty - "")
 			return (1); // '1' means a line was found
 		}
 		i++;
@@ -66,7 +66,7 @@ char	*str_join(char *buf, char *add)
 	newbuf = malloc(sizeof(*newbuf) * (len + strlen(add) + 1));
 	if (!newbuf)
 		terminate_with_error("Fatal error\n");
-	newbuf[0] = 0; // setting the first byte to '\0'-terminator to be protected from garbage value
+	newbuf[0] = 0; // setting the first byte to '\0'-terminator to be protected from garbage value, so strcat has a valid end to append to
 	if (buf != 0)
 		strcat(newbuf, buf);
 	free(buf);
@@ -78,8 +78,10 @@ void	broadcast(int sender, int server, char *msg)
 {
 	for (int fd = 0; fd <= max_fd; fd++)
 	{
-		if (FD_ISSET(fd, &writefds) && fd != sender && fd != server) // if a socket within the set of sockets to write to...
-			send(fd, msg, strlen(msg), MSG_NOSIGNAL); // writing to sockets with flag to suppress the SIGPIPE signal (when data is being sent to already closed socket)
+		// if a socket within the set of sockets to write to...
+		if (FD_ISSET(fd, &writefds) && fd != sender && fd != server)
+			send(fd, msg, strlen(msg), MSG_NOSIGNAL);
+		// writing to sockets with flag to suppress the SIGPIPE signal (when data is being sent to already closed socket)
 	}
 }
 
@@ -117,14 +119,14 @@ int	main(int argc, char **argv)
 
 	while (1)
 	{
-		// select() on each call overwrites \"ready\" fds, so each round needs a fresh copy
+		// select() on each call overwrites \"ready\" fds, so each round needs a fresh copy of all fds
 		readfds = writefds = allfds;
 
 		// max_fd + 1 = the upper bound of fds for select() to scan (from 0 to max_fd + 1)
-		// readfds and writefds are those who are ready (to prevent freezing the server);
+		// select outputs only the readfds and writefds that are ready (to prevent freezing the server);
 		// NULLs mean no exception set, no time-out set.
 		if (select(max_fd + 1, &readfds, &writefds, NULL, NULL) < 0)
-			continue ; // on error continue; readfds and writefds are overwritten
+			continue ; // continue on error; readfds and writefds are overwritten
  
 
 		// iterating through fds
@@ -162,7 +164,7 @@ int	main(int argc, char **argv)
 				if (bytes_read <= 0) // client left (normally if '0' or with error if '-1')
 				{
 					FD_CLR(fd, &allfds); // clearing fd from the set and stop watching it
-					FD_CLR(fd, &writefds);
+					FD_CLR(fd, &writefds); // clear it, so broadcast can't send it to the closed fd
 					close(fd);
 					free(clients[fd].msg); // releasing the leftover text
 					clients[fd].msg = NULL; // preventing double free + next client with this fd starts clean
