@@ -1,5 +1,9 @@
 # C_Miniserver
-Simple server where clients can connect and exchange messages
+Lightweight TCP server in C that:
+- handles multiple simultaneous client connections using POSIX sockets and `select()`
+- manages client lifecycle
+- does dynamic buffering to handle fragmented TCP streams
+- has message broadcasting implemented
 
 ## Compilation
 
@@ -7,6 +11,8 @@ You can compile both mini_serv and the test client with:
 
 cc -Wall -Wextra -Werror mini_serv.c -o mini_serv
 cc -Wall -Wextra -Werror client.c -o client
+
+Another way is using Makefile. Run <make>
 
 ## Usage
 
