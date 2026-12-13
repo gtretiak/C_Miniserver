@@ -126,18 +126,23 @@ int	main(int argc, char **argv)
 		// select outputs only the readfds and writefds that are ready (to prevent freezing the server);
 		// NULLs mean no exception set, no time-out set.
 		if (select(max_fd + 1, &readfds, &writefds, NULL, NULL) < 0)
-			continue ; // continue on error; readfds and writefds are overwritten
+			continue ;
+// continue on error means start a new cycle and try again if select() failed
+// Otherwise you use recv() and accept() on readfds and writefds that only look ready
+// Retry might be reasonable if select() was interrupted by a signal.
+// But if a closed fd left in a set, that would spin the error permanently.
+// Another solution is terminating outloud, but then one harmless signal would kill a healthy server and drop every client.
  
 
 		// iterating through fds
 		for (int fd = 0; fd <= max_fd; fd++)
 		{
-			// scanning every fd for \"readiness\"
+			// scanning every fd for readable (listener + already accepted clients)
 			if (!FD_ISSET(fd, &readfds))
 				continue ; // if no pending connection (nor data) on a client, skip it
 		
 			// accepting and registering a new client
-			if (fd == sockfd)
+			if (fd == sockfd) // readable sockfd means server is waiting for a new connection to accept
 			{
 				struct sockaddr_in	cli; // receives the connecting client's address
 				socklen_t		len = sizeof(cli);
@@ -158,7 +163,8 @@ int	main(int argc, char **argv)
 				sprintf(write_buf, "server: client %d just arrived\n", clients[client_fd].id);
 				broadcast(client_fd, sockfd, write_buf);
 			}
-			else // recv() branch, i.e. closed connection OR data from an existing client
+			else // client is readable
+			     // recv() branch, i.e. closed connection OR data from an existing client
 			{
 				int	bytes_read = recv(fd, read_buf, sizeof(read_buf) - 1, 0); // 0: no flags
 				if (bytes_read <= 0) // client left (normally if '0' or with error if '-1')
