@@ -5,6 +5,9 @@
 #include <sys/select.h> // select, fd_set, FD_ZERO, FD_SET, FD_CLR and FD_ISSET
 #include <sys/socket.h> // socket, bind, listen, accept, send, recv, sockaddr, AF_INET, SOCK_STREAM, socklen_t
 #include <netinet/in.h> // struct sockaddr_in, htons, htonl - ALLOWED? TODO
+#include <signal.h>
+
+volatile sig_atomic_t	running = 1;
 
 typedef struct s_client {
 	int	id; // unique id;
@@ -20,6 +23,12 @@ int	max_fd = 0; // needed by select() to iterate up
 int	next_id = 0; // counter to be used for assigning client ids
 char	read_buf[4096 + 1]; // max number of bytes read per one recv() + 1 for '\0'-terminator that recv() doesn't add
 char	write_buf[64]; // for the prefix strings only ('server: ' or 'client %d: '); client string have no limit so they never use it
+
+void	handler(int sig)
+{
+	(void)sig;
+	running = 0;
+}
 
 void	terminate_with_error(char *msg)
 {
@@ -85,6 +94,20 @@ void	broadcast(int sender, int server, char *msg)
 	}
 }
 
+void	cleanup(int server)
+{
+	for (int fd = 0; fd <= max_fd; fd++)
+	{
+		if (FD_ISSET(fd, &allfds))
+		{
+			if (fd != server)
+				free(clients[fd].msg);
+			close(fd);
+		}
+	}
+	FD_ZERO(&allfds);
+}
+
 int	main(int argc, char **argv)
 {
 	// 1. Argument checking
@@ -116,8 +139,8 @@ int	main(int argc, char **argv)
 	FD_ZERO(&allfds); // emptying the set
 	FD_SET(sockfd, &allfds); // adding listener, so select() can watch it and report when a connection is pending
 	max_fd = sockfd; // highest fd is the listener for now
-
-	while (1)
+	signal(SIGINT, handler);
+	while (running)
 	{
 		// select() on each call overwrites \"ready\" fds, so each round needs a fresh copy of all fds
 		readfds = writefds = allfds;
@@ -126,7 +149,11 @@ int	main(int argc, char **argv)
 		// select outputs only the readfds and writefds that are ready (to prevent freezing the server);
 		// NULLs mean no exception set, no time-out set.
 		if (select(max_fd + 1, &readfds, &writefds, NULL, NULL) < 0)
+		{
+			if (!running)
+				break ;
 			continue ;
+		}
 // continue on error means start a new cycle and try again if select() failed
 // Otherwise you use recv() and accept() on readfds and writefds that only look ready
 // Retry might be reasonable if select() was interrupted by a signal.
@@ -193,4 +220,6 @@ int	main(int argc, char **argv)
 			}
 		}
 	}
+	cleanup(sockfd);
+	return(0);
 }
